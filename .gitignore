@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-tsc/
+generated/
+.env
+.env.*
+!.env.example
+*.log
+*.cookies

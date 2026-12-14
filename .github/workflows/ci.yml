@@ -1,0 +1,89 @@
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    env:
+      DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Generate Prisma Client
+        working-directory: backend
+        run: npx prisma generate --config prisma.config.ts
+
+      - name: Backend typecheck
+        working-directory: backend
+        run: npm run typecheck
+
+      - name: Backend tests
+        working-directory: backend
+        run: npm test
+
+      - name: Build backend
+        working-directory: backend
+        run: npm run build
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: web
+        run: npm run build
+
+      - name: Create test environment
+        run: |
+          echo "POSTGRES_PASSWORD=labpass" > .env
+          echo "SESSION_SECRET=$(openssl rand -hex 32)" >> .env
+
+      - name: Start Docker environment
+        run: docker compose up -d --build
+
+      - name: Integration smoke test
+        run: |
+          set -eu
+
+          for i in $(seq 1 60); do
+            if docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./lab-root.crt; then
+              break
+            fi
+            sleep 2
+          done
+
+          test -s lab-root.crt
+
+          curl --fail --retry 30 --retry-connrefused \
+            --retry-delay 2 --cacert lab-root.crt \
+            https://localhost:8443/api/ready
+
+          curl --fail --cacert lab-root.crt \
+            -c lab.cookies -X POST \
+            https://localhost:8443/api/session
+
+          curl --fail --cacert lab-root.crt \
+            -b lab.cookies \
+            https://localhost:8443/api/session \
+            | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>{if(JSON.parse(s).counter!==1)process.exit(1)})"
+
+      - name: Print logs on failure
+        if: failure()
+        run: docker compose logs
+
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v
