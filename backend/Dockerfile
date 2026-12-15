@@ -1,4 +1,8 @@
-FROM node:22-bookworm-slim
+FROM node:24.24.0-bookworm-slim
+
+RUN node --version \
+    && npm --version \
+    && node -e 'console.log("Node runtime OK")'
 
 WORKDIR /app
 

@@ -1,0 +1,142 @@
+name: Release - Continuous Delivery
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # 1. Get source code
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 2. Extract version from Git tag
+      - name: Prepare release
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "OWNER=$OWNER" >> "$GITHUB_ENV"
+
+          echo "Release version: $VERSION"
+
+      # 3. Create temporary test environment
+      - name: Prepare test environment
+        run: |
+          umask 077
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" > .env
+          echo "SESSION_SECRET=$(openssl rand -hex 32)" >> .env
+
+      # 4. Build application images
+      - name: Build Docker images
+        run: docker compose build api web
+
+      # 5. Run unit tests inside the built image
+      - name: Backend unit tests
+        run: |
+          docker run --rm \
+            --pull never \
+            "architecture-lab-api:$APP_VERSION" \
+            npm test
+
+      # 6. Start integration test environment
+      - name: Start test environment
+        run: |
+          docker compose pull db caddy
+
+          docker compose up -d \
+            --no-build --pull never \
+            --wait --wait-timeout 120
+
+      # 7. Verify the actual application
+      - name: Smoke tests
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose cp \
+              caddy:/data/caddy/pki/authorities/local/root.crt \
+              scripts/vm-root.crt; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          test -s scripts/vm-root.crt
+
+          bash scripts/smoke-test.sh \
+            "$APP_VERSION" \
+            https://localhost:8443
+
+      # 8. Login to GHCR
+      - name: Login to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" --password-stdin
+
+      # 9. Tag and publish tested images
+      - name: Publish Docker images
+        run: |
+          for service in api web; do
+            LOCAL="architecture-lab-$service:$APP_VERSION"
+            REMOTE="ghcr.io/$OWNER/architecture-lab-$service"
+
+            docker tag "$LOCAL" "$REMOTE:$APP_VERSION"
+            docker tag "$LOCAL" "$REMOTE:sha-$GITHUB_SHA"
+
+            docker push "$REMOTE:$APP_VERSION"
+            docker push "$REMOTE:sha-$GITHUB_SHA"
+          done
+
+      # 10. Record release information
+      - name: Release summary
+        run: |
+          {
+            echo "## Release $APP_VERSION"
+            echo ""
+            echo "Commit: $GITHUB_SHA"
+            echo ""
+            echo '```'
+            docker buildx imagetools inspect \
+              "ghcr.io/$OWNER/architecture-lab-api:$APP_VERSION"
+
+            docker buildx imagetools inspect \
+              "ghcr.io/$OWNER/architecture-lab-web:$APP_VERSION"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Print logs if deployment tests fail
+      - name: Failure logs
+        if: failure()
+        run: docker compose logs
+
+      # Clean up temporary environment
+      - name: Cleanup
+        if: always()
+        run: |
+          docker compose down -v
+          docker logout ghcr.io
+          rm -f .env scripts/vm-root.crt
